@@ -2,7 +2,9 @@
 
 ## Scope
 
-This plan defines 20 high-value repository setup controls for a production-grade open-source .NET middleware project, then records implementation status.
+This plan defines 20 repository setup controls (CI, security scanning, release and contribution automation) for an open-source .NET middleware project, then records implementation status.
+
+These controls cover the repository, not the proxy's runtime features. For what the proxy does today and what is planned, see [architecture](architecture.md).
 
 ## Top 20 Controls
 

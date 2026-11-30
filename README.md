@@ -1,8 +1,9 @@
 # TensorGate
 
-**Production-grade ASP.NET Core middleware for AI safety** — a zero-allocation
-YARP reverse proxy with local ONNX inference for real-time LLM payload
-inspection, prompt injection detection, and semantic sanitization.
+**Status: early scaffold.** An ASP.NET Core and YARP reverse proxy that reads the
+prompt out of OpenAI-compatible requests, streams responses through, and can block or
+forward each request via a pluggable classifier. The shipped classifier allows
+everything. The local ONNX model and the latency figures below are planned, not built.
 
 [![CI](https://github.com/TensorGateLabs/TensorGate/actions/workflows/ci.yml/badge.svg)](https://github.com/TensorGateLabs/TensorGate/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)

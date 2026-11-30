@@ -3,7 +3,8 @@
 **Status: early scaffold.** An ASP.NET Core and YARP reverse proxy that reads the
 prompt out of OpenAI-compatible requests, streams responses through, and can block or
 forward each request via a pluggable classifier. The shipped classifier allows
-everything. The local ONNX model and the latency figures below are planned, not built.
+everything. The classification model and every latency figure in this README are
+planned, not built: see [Planned design](#planned-design-not-built).
 
 [![CI](https://github.com/TensorGateLabs/TensorGate/actions/workflows/ci.yml/badge.svg)](https://github.com/TensorGateLabs/TensorGate/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -12,94 +13,139 @@ everything. The local ONNX model and the latency figures below are planned, not 
 
 ---
 
+## Project Status
+
+Sprint 1 scaffolding is in progress. Sprints 2 and 3 have not started.
+
+| Area | State |
+|:-----|:------|
+| YARP proxy for `/v1/*` to a configurable OpenAI-compatible upstream | Built |
+| `/health` endpoint for orchestration probes | Built |
+| Prompt extraction from request JSON (`messages[].content`, `prompt`) | Built |
+| Classification seam (`IPromptClassifier`, blocks with HTTP 403 on `Block`) | Built |
+| Shipped classifier | Placeholder: `AllowAllPromptClassifier` allows every prompt |
+| Server-sent event (`text/event-stream`) pass-through | Built |
+| Tokenizer, model inference, hot reload | Not built (Sprint 2 and 3) |
+| Latency or memory measurements | None taken |
+
+The solution builds and its xUnit suite runs in CI.
+
 ## Overview
 
-TensorGate is an out-of-process containerized sidecar that intercepts,
-evaluates, and sanitizes Large Language Model (LLM) traffic in real time.
-It sits between your application and upstream LLM providers as a YARP
-reverse proxy, running local INT8-quantized ONNX classification models
-to detect prompt injections and adversarial payloads within a strict
-sub-50ms latency budget on pure CPU hardware.
+TensorGate is a reverse proxy meant to sit between an application and an upstream
+Large Language Model (LLM) provider. Today it does the plumbing:
 
-### Key Design Principles
+1. **Network interception.** YARP forwards `/v1/*` to the configured upstream. Routes
+   opt into inspection with the `TensorGate.Classify` route metadata flag.
+2. **Prompt extraction.** For JSON request bodies, a `Utf8JsonReader` state machine
+   over `ReadOnlySpan<byte>` copies the prompt text (`messages[].content` or `prompt`)
+   into a buffer.
+3. **Decision gate.** The extracted bytes go to `IPromptClassifier.Classify`. On
+   `Block`, the proxy answers HTTP 403 with a JSON error (tested with a stub classifier).
+   On `Allow`, the original body is forwarded unchanged.
+4. **Response streaming.** `text/event-stream` responses are passed through with
+   `Cache-Control: no-cache` and `X-Accel-Buffering: no`, and response buffering is off
+   in the cluster config.
 
-- **Zero-Allocation Pipeline** — From raw HTTP bytes to ONNX tensor evaluation,
-  the hot path avoids managed heap allocations using `Span<T>`,
-  `ArrayPool<T>`, and `Utf8JsonReader`/`Utf8JsonWriter` to eliminate GC pauses
-  under high concurrency.
-- **CPU-Only Inference** — INT8 statically quantized `all-MiniLM-L6-v2` achieves 8–12ms classification latency via AVX-512 VNNI, fitting entirely within L3 cache (~23 MB).
-- **SSE Stream Preservation** — Transparent forwarding of `text/event-stream` responses without buffering, maintaining real-time token streaming from upstream providers.
-- **Lock-Free Hot Reload** — Atomic reference-counted model swapping via `RefCountDisposable` pattern enables zero-downtime weight updates without race conditions or access violations.
-- **NIST AI RMF Alignment** — Architecture maps directly to the Govern, Map, Measure, and Manage pillars of NIST AI 600-1.
+The shipped classifier returns `Allow` for every prompt, so nothing is blocked yet. The
+proxy transform also buffers the whole request body into a byte array before
+extraction, so the hot path is not allocation-free today.
 
-## Architecture
+### Current request path
 
 ```text
-┌─────────────┐     ┌──────────────────────────────────────────┐     ┌──────────────┐
-│  Application │────▶│              TensorGate Sidecar           │────▶│  LLM Provider │
-│  (Internal)  │◀────│                                          │◀────│  (Upstream)   │
-└─────────────┘     │  ┌────────┐  ┌───────────┐  ┌─────────┐ │     └──────────────┘
-                    │  │  YARP   │─▶│ Tokenizer │─▶│  ONNX   │ │
-                    │  │ Proxy   │  │ (Zero-    │  │ Runtime │ │
-                    │  │         │  │  Alloc)   │  │ (INT8)  │ │
-                    │  └────────┘  └───────────┘  └─────────┘ │
-                    └──────────────────────────────────────────┘
+┌─────────────┐     ┌───────────────────────────────────────────────┐     ┌──────────────┐
+│ Application │────▶│                  TensorGate                   │────▶│ LLM Provider │
+│             │◀────│                                               │◀────│  (Upstream)  │
+└─────────────┘     │  ┌───────┐   ┌──────────────┐   ┌───────────┐ │     └──────────────┘
+                    │  │ YARP  │──▶│ Utf8Json     │──▶│ IPrompt-  │ │
+                    │  │ Proxy │   │ prompt       │   │ Classifier│ │
+                    │  │       │   │ extractor    │   │ (allow-all│ │
+                    │  │       │   │              │   │  today)   │ │
+                    │  └───────┘   └──────────────┘   └───────────┘ │
+                    └───────────────────────────────────────────────┘
 ```
 
-> **Deeper reference:** [System architecture](docs/architecture.md) (topology, data
-> flow, component map) and the [Architecture Decision Records](docs/adr/README.md)
-> documenting why YARP, `Utf8JsonReader`, INT8 ONNX, and `RefCountDisposable` were chosen.
-
-### Pipeline Flow
-
-1. **Network Interception** — YARP captures outbound LLM API traffic via `AddRequestTransform`
-2. **Zero-Alloc JSON Parsing** — `Utf8JsonReader` state machine extracts prompt fields directly from the byte stream
-3. **Tokenization** — `Microsoft.ML.Tokenizers` (BertTokenizer/WordPiece) encodes over `ReadOnlySpan<char>` without intermediate string allocations
-4. **Tensor Binding** — `ArrayPool<long>` leased buffers are pinned and bound to `OrtValue.CreateTensorValueFromMemory`
-5. **Classification** — Single forward pass through INT8 MiniLM yields Safe/Malicious probability in 8–12ms
-6. **Decision Gate** — Malicious payloads are blocked synchronously; safe payloads stream through unmodified
-
-## Technology Stack
+## Technology Stack (built)
 
 | Layer | Technology | Purpose |
 |:------|:-----------|:--------|
 | Reverse Proxy | [YARP](https://github.com/microsoft/reverse-proxy) | Traffic interception and SSE stream forwarding |
-| JSON Processing | `Utf8JsonReader` / `Utf8JsonWriter` | Zero-allocation payload parsing |
-| Tokenization | [Microsoft.ML.Tokenizers](https://github.com/dotnet/machinelearning) | Allocation-free BPE/WordPiece encoding |
+| JSON Processing | `Utf8JsonReader` | Span-based prompt extraction |
+| Tests | xUnit, `Microsoft.AspNetCore.Mvc.Testing` | Unit and in-process proxy integration tests |
+
+## Planned design (not built)
+
+Everything in this section is design intent for Sprints 2 and 3. None of it is in the
+code yet, and none of the numbers below has been measured.
+
+- **Classifier.** Replace `AllowAllPromptClassifier` with local INT8-quantized ONNX
+  classification (`all-MiniLM-L6-v2`) on CPU, behind the same `IPromptClassifier` seam.
+- **Latency budget.** Goal: sub-50ms end to end, with 8–12ms model inference via AVX-512
+  VNNI. These are design targets, not results from this repo.
+- **Allocation-free hot path.** Goal: no managed heap allocations from request bytes to
+  tensor, using `Span<T>`, `ArrayPool<T>` and `Utf8JsonReader`/`Utf8JsonWriter`.
+- **Tokenization.** `Microsoft.ML.Tokenizers` (BertTokenizer/WordPiece) over
+  `ReadOnlySpan<char>`.
+- **Tensor binding.** `ArrayPool<long>` leased buffers pinned and bound with
+  `OrtValue.CreateTensorValueFromMemory`.
+- **Hot reload.** Swap model weights without downtime using a reference-counted
+  `RefCountDisposable` pattern.
+- **Validation.** Adversarial evaluation with [HarmBench](https://github.com/centerforaisafety/HarmBench).
+- **NIST AI RMF mapping.** Map the design to the Govern, Map, Measure and Manage
+  functions of NIST AI 600-1.
+
+### Planned request path
+
+```text
+┌─────────────┐     ┌──────────────────────────────────────────┐     ┌──────────────┐
+│ Application │────▶│            TensorGate (planned)          │────▶│ LLM Provider │
+│             │◀────│                                          │◀────│  (Upstream)  │
+└─────────────┘     │  ┌────────┐  ┌───────────┐  ┌─────────┐  │     └──────────────┘
+                    │  │  YARP  │─▶│ Tokenizer │─▶│  ONNX   │  │
+                    │  │ Proxy  │  │           │  │ Runtime │  │
+                    │  │        │  │           │  │ (INT8)  │  │
+                    │  └────────┘  └───────────┘  └─────────┘  │
+                    └──────────────────────────────────────────┘
+```
+
+### Planned stack
+
+| Layer | Technology | Purpose |
+|:------|:-----------|:--------|
+| Tokenization | [Microsoft.ML.Tokenizers](https://github.com/dotnet/machinelearning) | WordPiece encoding |
 | Inference | [ONNX Runtime](https://github.com/microsoft/onnxruntime) | INT8 quantized CPU inference |
 | Model | [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) | Sequence classification (22.7M params) |
 | Concurrency | `Interlocked` / `Volatile` / CAS loops | Lock-free reference counting |
 | Validation | [HarmBench](https://github.com/centerforaisafety/HarmBench) | Adversarial red-team evaluation |
 
-## Performance Targets
+### Performance targets (not measured)
 
-| Metric | Target | Mechanism |
-|:-------|:-------|:----------|
+| Metric | Target | Planned mechanism |
+|:-------|:-------|:------------------|
 | End-to-end latency | < 50ms | INT8 quantization + AVX-512 VNNI |
-| Inference latency | 8–12.3ms | Static quantization, L3 cache residency |
+| Inference latency | 8–12ms | Static quantization, L3 cache residency |
 | Heap allocations | 0 bytes on hot path | `Span<T>`, `ArrayPool<T>`, `Utf8JsonReader` |
 | Model memory | ~23 MB | INT8 weight compression |
 | Model hot-reload | Zero downtime | Atomic `RefCountDisposable` double buffering |
 
-## Project Status
+### Planned sprints
 
-Sprint 1 scaffolding is in progress: the solution builds, YARP proxies `/v1/*` to a
-configurable OpenAI-compatible upstream, and `/health` is exposed for orchestration probes.
+| Sprint | Focus | State |
+|:-------|:------|:------|
+| Sprint 1 | Foundational Scaffolding & Proxy Mechanics | In progress |
+| Sprint 2 | Memory Optimization & Inference Engines | Not started |
+| Sprint 3 | Concurrency, Hot-Swapping & Validation | Not started |
 
-```bash
-cd ~/TensorGate
-./scripts/setup-local-dev.sh
-./scripts/smoke-yarp.sh   # mock upstream on :9090, proxy on :8080
-dotnet run --project src/TensorGate.Proxy
-```
+### Design references
 
-This project is under active development following a structured sprint cadence:
-
-| Sprint | Focus | Duration |
-|:-------|:------|:---------|
-| Sprint 1 | Foundational Scaffolding & Proxy Mechanics | Days 1–14 |
-| Sprint 2 | Memory Optimization & Inference Engines | Days 15–28 |
-| Sprint 3 | Concurrency, Hot-Swapping & Validation | Days 29–42 |
+- [System architecture](docs/architecture.md) (topology, data flow, component map) and the
+  [Architecture Decision Records](docs/adr/README.md) on why YARP, `Utf8JsonReader`,
+  INT8 ONNX and `RefCountDisposable` were chosen. The ADRs record decisions, not
+  shipped code.
+- [ONNX Runtime C# API](https://onnxruntime.ai/docs/get-started/with-csharp.html)
+- [HarmBench: A Standardized Evaluation Framework for Automated Red Teaming](https://github.com/centerforaisafety/HarmBench)
+- [NIST AI 600-1 Risk Management Framework](https://www.nist.gov/artificial-intelligence)
 
 Track progress on the [TensorGate Project Board](https://github.com/orgs/TensorGateLabs/projects/1).
 
@@ -120,7 +166,11 @@ dotnet build
 # Run tests
 dotnet test
 
-# Run the sidecar
+# Local smoke test: mock upstream on :9090, proxy on :8080
+./scripts/setup-local-dev.sh
+./scripts/smoke-yarp.sh
+
+# Run the proxy
 dotnet run --project src/TensorGate.Proxy
 ```
 
@@ -144,8 +194,5 @@ This project is licensed under the MIT License — see the [LICENSE](LICENSE) fi
 
 ## References
 
-- [NIST AI 600-1 Risk Management Framework](https://www.nist.gov/artificial-intelligence)
 - [OWASP Top 10 for LLM Applications](https://owasp.org/www-project-top-10-for-large-language-model-applications/)
-- [HarmBench: A Standardized Evaluation Framework for Automated Red Teaming](https://github.com/centerforaisafety/HarmBench)
 - [Microsoft YARP Documentation](https://microsoft.github.io/reverse-proxy/)
-- [ONNX Runtime C# API](https://onnxruntime.ai/docs/get-started/with-csharp.html)

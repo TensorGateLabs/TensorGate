@@ -48,9 +48,17 @@ The following are in scope for security reports:
 
 ## Security Design Principles
 
-TensorGate is built with security as a core architectural concern:
+TensorGate is an early scaffold. Security is a design goal; the list below separates what is built from what is planned.
+
+Built today:
+
+- **Single gate before upstream:** On routes flagged `TensorGate.Classify`, the request prompt is extracted and passed to `IPromptClassifier`;
+  a `Block` result returns HTTP 403 and the request is not forwarded. The shipped classifier allows every prompt.
+- **Repository security workflows:** workflow files for CodeQL, dependency review, secret scanning (Gitleaks), OpenSSF Scorecards and SBOM generation are in `.github/workflows`.
+
+Planned, not built:
 
 - **Defense in depth:** Multiple validation layers before traffic reaches upstream providers
-- **Zero-trust proxy:** All LLM traffic is inspected regardless of source
-- **Deterministic resource management:** Lock-free reference counting prevents resource leaks and access violations
-- **Continuous adversarial validation:** Automated HarmBench testing in CI/CD pipeline
+- **Zero-trust proxy:** All LLM traffic inspected regardless of source
+- **Deterministic resource management:** Lock-free reference counting (`RefCountDisposable`) for model lifetime
+- **Continuous adversarial validation:** Automated HarmBench testing in the CI/CD pipeline
